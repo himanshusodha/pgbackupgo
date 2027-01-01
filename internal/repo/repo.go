@@ -230,7 +230,13 @@ func (r *Repo) ListBackups(ctx context.Context, db string) ([]Backup, error) {
 		}
 		out = append(out, *b)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	// Sort by the precise start time: IDs only have one-second resolution.
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].StartTime.Equal(out[j].StartTime) {
+			return out[i].StartTime.Before(out[j].StartTime)
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out, nil
 }
 

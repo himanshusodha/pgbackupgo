@@ -80,10 +80,9 @@ func Run(ctx context.Context, r *repo.Repo, db config.Database, opts Options) (*
 		}
 	}
 
-	startTime := time.Now().UTC()
-	id := repo.NewBackupID(startTime, typ)
-	if _, err := r.LoadBackup(ctx, db.Name, id); err == nil {
-		return nil, fmt.Errorf("a backup with id %s already exists; try again in a second", id)
+	startTime, id, err := newID(ctx, r, db.Name, typ)
+	if err != nil {
+		return nil, err
 	}
 	log.Info("backup started", "id", id, "type", typ)
 
@@ -147,6 +146,28 @@ func Run(ctx context.Context, r *repo.Repo, db config.Database, opts Options) (*
 	log.Info("backup finished", "id", id, "type", typ,
 		"size", b.Size(), "stored", b.StoredSize(), "took", b.StopTime.Sub(b.StartTime).Round(time.Second))
 	return b, nil
+}
+
+// newID picks a backup ID that isn't taken yet. IDs have one-second
+// resolution, so if one was already used this second we wait for the next.
+func newID(ctx context.Context, r *repo.Repo, db string, typ repo.BackupType) (time.Time, string, error) {
+	for range 3 {
+		now := time.Now().UTC()
+		id := repo.NewBackupID(now, typ)
+		exists, err := r.Store.Exists(ctx, repo.ChunkKey(db, id, "backup_manifest", 0))
+		if err != nil {
+			return now, "", err
+		}
+		if _, lerr := r.LoadBackup(ctx, db, id); !exists && lerr != nil {
+			return now, id, nil
+		}
+		select {
+		case <-time.After(time.Until(now.Truncate(time.Second).Add(time.Second))):
+		case <-ctx.Done():
+			return now, "", ctx.Err()
+		}
+	}
+	return time.Time{}, "", fmt.Errorf("could not find a free backup id")
 }
 
 // findParent picks the backup a diff/incr builds on. It returns nil (take a
