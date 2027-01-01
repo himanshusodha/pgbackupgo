@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -25,6 +26,16 @@ type Options struct {
 	// RestoreCommand is written as Postgres's restore_command, normally
 	// built with RestoreCommand(). Postgres runs it to fetch each WAL file.
 	RestoreCommand string
+
+	// TablespaceMapping moves tablespaces: old location on the server → new
+	// empty directory. Unmapped ones go to "<TargetDir>-tablespaces/<oid>";
+	// a restore never writes to the old location unless you map it there.
+	TablespaceMapping map[string]string
+
+	// RecoveryEndCommand is written as recovery_end_command, normally
+	// built with RecoveryEndCommand(). It removes the restore settings once
+	// the restored database is open. Empty leaves them in place.
+	RecoveryEndCommand string
 
 	// CombineBinary merges a diff/incr chain (default "pg_combinebackup",
 	// which ships with Postgres 17+ and must match the backup's version).
@@ -48,6 +59,17 @@ func Execute(ctx context.Context, r *repo.Repo, plan *Plan, opts Options) error 
 	if opts.RestoreCommand == "" {
 		return errors.New("restore command is required")
 	}
+	var err error
+	if opts.TargetDir != "" {
+		// Tablespace links, and pg_combinebackup, need absolute paths.
+		if opts.TargetDir, err = filepath.Abs(opts.TargetDir); err != nil {
+			return err
+		}
+	}
+	spaces, err := newTablespaces(plan, opts)
+	if err != nil {
+		return err
+	}
 	if err := prepareEmptyDir(opts.TargetDir); err != nil {
 		return err
 	}
@@ -56,16 +78,23 @@ func Execute(ctx context.Context, r *repo.Repo, plan *Plan, opts Options) error 
 	if !plan.NeedsCombine {
 		// One full backup: unpack straight into the target.
 		log.Info("restoring backup", "id", plan.chain[0].ID, "to", opts.TargetDir)
-		if err := extractBackup(ctx, r, &plan.chain[0], opts.TargetDir); err != nil {
+		dirs, err := extractBackup(ctx, r, &plan.chain[0], opts.TargetDir, spaces.prepare)
+		if err != nil {
+			return err
+		}
+		if err := linkTablespaces(opts.TargetDir, dirs); err != nil {
+			return err
+		}
+		if err := spaces.used(); err != nil {
 			return err
 		}
 	} else {
-		if err := restoreChain(ctx, r, plan, opts, log); err != nil {
+		if err := restoreChain(ctx, r, plan, opts, spaces, log); err != nil {
 			return err
 		}
 	}
 
-	if err := writeRecoveryConfig(opts.TargetDir, opts.RestoreCommand, plan); err != nil {
+	if err := writeRecoveryConfig(opts.TargetDir, opts.RestoreCommand, opts.RecoveryEndCommand, plan); err != nil {
 		return err
 	}
 	// Postgres refuses to start unless only its owner can read the directory.
@@ -78,7 +107,7 @@ func Execute(ctx context.Context, r *repo.Repo, plan *Plan, opts Options) error 
 
 // restoreChain unpacks every backup of a diff/incr chain into its own
 // folder, then lets pg_combinebackup merge them into the target.
-func restoreChain(ctx context.Context, r *repo.Repo, plan *Plan, opts Options, log *slog.Logger) error {
+func restoreChain(ctx context.Context, r *repo.Repo, plan *Plan, opts Options, spaces *tablespaces, log *slog.Logger) error {
 	combine := opts.CombineBinary
 	if combine == "" {
 		combine = "pg_combinebackup"
@@ -95,6 +124,7 @@ func restoreChain(ctx context.Context, r *repo.Repo, plan *Plan, opts Options, l
 	defer os.RemoveAll(parts)
 
 	var dirs []string
+	var last []extractedSpace // tablespaces of the newest backup
 	for i := range plan.chain {
 		b := &plan.chain[i]
 		dir := filepath.Join(parts, fmt.Sprintf("%02d-%s", i, b.ID))
@@ -102,10 +132,40 @@ func restoreChain(ctx context.Context, r *repo.Repo, plan *Plan, opts Options, l
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}
-		if err := extractBackup(ctx, r, b, dir); err != nil {
+		staging := dir + ".tablespaces"
+		extracted, err := extractBackup(ctx, r, b, dir, func(oid, _ string) (string, error) {
+			return filepath.Join(staging, oid), nil
+		})
+		if err != nil {
+			return err
+		}
+		if err := linkTablespaces(dir, extracted); err != nil {
 			return err
 		}
 		dirs = append(dirs, dir)
+		last = extracted
+	}
+
+	// pg_combinebackup is told where each tablespace of the newest backup
+	// should end up.
+	args := append([]string{}, dirs...)
+	var final []extractedSpace
+	for _, e := range last {
+		if e.location == "" {
+			continue // lives inside the data directory
+		}
+		dest, err := spaces.destination(e.oid, e.location)
+		if err != nil {
+			return err
+		}
+		if _, err := spaces.prepare(e.oid, e.location); err != nil {
+			return err
+		}
+		args = append(args, "-T", escapeMapping(e.dir)+"="+escapeMapping(dest))
+		final = append(final, extractedSpace{oid: e.oid, location: e.location, dir: dest})
+	}
+	if err := spaces.used(); err != nil {
+		return err
 	}
 
 	// pg_combinebackup creates the output directory itself.
@@ -113,12 +173,14 @@ func restoreChain(ctx context.Context, r *repo.Repo, plan *Plan, opts Options, l
 		return err
 	}
 	log.Info("merging backups with pg_combinebackup", "backups", len(dirs))
-	args := append(dirs, "-o", opts.TargetDir)
+	args = append(args, "-o", opts.TargetDir)
 	out, err := exec.CommandContext(ctx, combine, args...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("pg_combinebackup failed: %v\n%s", err, out)
 	}
-	return nil
+	// The copied tablespace_map still names the old locations, and Postgres
+	// would follow it on startup.
+	return rewriteTablespaceMap(opts.TargetDir, final)
 }
 
 // prepareEmptyDir creates dir, or accepts it if it exists and is empty.
@@ -138,33 +200,71 @@ func prepareEmptyDir(dir string) error {
 	return nil
 }
 
-// extractBackup downloads one backup into dir: base.tar is unpacked, and
+// extractedSpace is one tablespace unpacked from a backup.
+type extractedSpace struct {
+	oid      string
+	location string // where it was on the server; "" if inside the data directory
+	dir      string // where its files are now
+}
+
+// extractBackup downloads one backup into dir: base.tar is unpacked,
 // Postgres's backup_manifest is written next to it (pg_combinebackup and
-// pg_verifybackup need it).
-func extractBackup(ctx context.Context, r *repo.Repo, b *repo.Backup, dir string) error {
+// pg_verifybackup need it), and every tablespace archive goes to the
+// directory place() names for it.
+func extractBackup(ctx context.Context, r *repo.Repo, b *repo.Backup, dir string,
+	place func(oid, location string) (string, error)) ([]extractedSpace, error) {
+	// base.tar comes first: it says where the tablespaces were.
+	base, ok := b.Archive("base.tar")
+	if !ok {
+		return nil, fmt.Errorf("backup %s has no base.tar", b.ID)
+	}
+	if err := downloadAndExtract(ctx, r, base.Chunks, dir); err != nil {
+		return nil, fmt.Errorf("backup %s: %w", b.ID, err)
+	}
+	locations, err := readTablespaceMap(dir)
+	if err != nil {
+		return nil, fmt.Errorf("backup %s: %w", b.ID, err)
+	}
+
+	var spaces []extractedSpace
 	for _, a := range b.Archives {
-		switch a.Name {
-		case "base.tar":
-			if err := downloadAndExtract(ctx, r, a.Chunks, dir); err != nil {
-				return fmt.Errorf("backup %s: %w", b.ID, err)
-			}
-		case "backup_manifest":
+		switch {
+		case a.Name == "base.tar":
+		case a.Name == "backup_manifest":
 			f, err := os.OpenFile(filepath.Join(dir, "backup_manifest"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			err = pipeline.Download(ctx, r.Store, r.Codec, a.Chunks, r.Workers, f)
 			if cerr := f.Close(); err == nil {
 				err = cerr
 			}
 			if err != nil {
-				return fmt.Errorf("backup %s manifest: %w", b.ID, err)
+				return nil, fmt.Errorf("backup %s manifest: %w", b.ID, err)
 			}
+		case tablespaceArchiveRe.MatchString(a.Name):
+			space := extractedSpace{oid: strings.TrimSuffix(a.Name, ".tar")}
+			if space.location = locations[space.oid]; space.location != "" {
+				if space.dir, err = place(space.oid, space.location); err != nil {
+					return nil, err
+				}
+			} else if inPlace(b, space.oid) {
+				space.dir = filepath.Join(dir, "pg_tblspc", space.oid)
+			} else {
+				return nil, fmt.Errorf("backup %s: tablespace %s is not listed in tablespace_map", b.ID, space.oid)
+			}
+			if err := os.MkdirAll(space.dir, 0o700); err != nil {
+				return nil, err
+			}
+			if err := downloadAndExtract(ctx, r, a.Chunks, space.dir); err != nil {
+				return nil, fmt.Errorf("backup %s tablespace %s: %w", b.ID, space.oid, err)
+			}
+			spaces = append(spaces, space)
 		default:
-			return fmt.Errorf("backup %s contains tablespace archive %s; restoring extra tablespaces is not supported yet", b.ID, a.Name)
+			return nil, fmt.Errorf("backup %s contains an unknown archive %q", b.ID, a.Name)
 		}
 	}
-	return nil
+	return spaces, nil
 }
 
 // downloadAndExtract streams chunks through a pipe into a tar reader, so a
@@ -179,9 +279,16 @@ func downloadAndExtract(ctx context.Context, r *repo.Repo, chunks []pipeline.Chu
 	return err
 }
 
-// extractTar unpacks a Postgres base backup tar into dir. It refuses
-// entries that would land outside dir.
+// extractTar unpacks a Postgres backup tar into dir. It refuses entries that
+// would land outside dir, and creates no links from the archive.
 func extractTar(src io.Reader, dir string) error {
+	// os.Root refuses any path that would leave dir, symlinks included.
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
 	tr := tar.NewReader(src)
 	for {
 		hdr, err := tr.Next()
@@ -195,18 +302,17 @@ func extractTar(src io.Reader, dir string) error {
 		if filepath.IsAbs(name) || name == ".." || strings.HasPrefix(name, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("refusing unsafe path in backup: %q", hdr.Name)
 		}
-		target := filepath.Join(dir, name)
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(target, 0o700); err != nil {
+			if err := root.MkdirAll(name, 0o700); err != nil {
 				return err
 			}
 		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+			if err := root.MkdirAll(filepath.Dir(name), 0o700); err != nil {
 				return err
 			}
-			f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, hdr.FileInfo().Mode().Perm()|0o600)
+			f, err := root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, hdr.FileInfo().Mode().Perm()&0o700|0o600)
 			if err != nil {
 				return err
 			}
@@ -218,19 +324,35 @@ func extractTar(src io.Reader, dir string) error {
 				return err
 			}
 		case tar.TypeSymlink, tar.TypeLink:
-			// Base backups only contain links for extra tablespaces.
-			return fmt.Errorf("backup contains a link (%s); restoring tablespaces is not supported yet", hdr.Name)
+			// The only links in a base backup point at tablespaces. We make
+			// those ourselves, to where the tablespace was restored.
+			if hdr.Typeflag == tar.TypeSymlink && tablespaceLinkRe.MatchString(filepath.ToSlash(name)) {
+				continue
+			}
+			return fmt.Errorf("refusing unexpected link in backup: %q", hdr.Name)
 		default:
 			// Nothing else appears in base backups; skip quietly.
 		}
 	}
 }
 
+// The lines that mark what restore added to postgresql.auto.conf.
+const (
+	settingsBegin = "# Added by pgbackupgo restore on "
+	settingsEnd   = "# End of pgbackupgo restore settings"
+)
+
+// RecoveryEndCommand builds the recovery_end_command that tidies up. Postgres
+// runs it from the data directory, so "." is the restored copy.
+func RecoveryEndCommand(binary string) string {
+	return fmt.Sprintf(`"%s" recovery-done .`, binary)
+}
+
 // writeRecoveryConfig tells Postgres, on its next start, to recover: fetch
 // WAL with restore_command, stop at the target, then open for writes.
-func writeRecoveryConfig(dir, restoreCommand string, plan *Plan) error {
+func writeRecoveryConfig(dir, restoreCommand, endCommand string, plan *Plan) error {
 	var b strings.Builder
-	fmt.Fprintf(&b, "\n# Added by pgbackupgo restore on %s\n", time.Now().UTC().Format(time.RFC3339))
+	fmt.Fprintf(&b, "\n%s%s\n", settingsBegin, time.Now().UTC().Format(time.RFC3339))
 	fmt.Fprintf(&b, "restore_command = %s\n", quote(restoreCommand))
 	switch {
 	case plan.TargetName != "":
@@ -242,21 +364,107 @@ func writeRecoveryConfig(dir, restoreCommand string, plan *Plan) error {
 		// Once the target is reached, become a normal read-write database.
 		b.WriteString("recovery_target_action = 'promote'\n")
 	}
+	if endCommand != "" {
+		fmt.Fprintf(&b, "recovery_end_command = %s\n", quote(endCommand))
+	}
+	b.WriteString(settingsEnd + "\n")
 
-	f, err := os.OpenFile(filepath.Join(dir, "postgresql.auto.conf"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
+	// A backup of an earlier restore (or of a standby) can carry settings
+	// that would clash with ours.
+	conf := filepath.Join(dir, "postgresql.auto.conf")
+	old, err := os.ReadFile(conf)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if _, err := f.WriteString(b.String()); err != nil {
-		f.Close()
+	if err := replaceFile(conf, stripRestoreSettings(string(old))+b.String()); err != nil {
 		return err
 	}
-	if err := f.Close(); err != nil {
+	// standby.signal (present when the backup came from a standby) would keep
+	// the copy read-only forever.
+	if err := os.Remove(filepath.Join(dir, "standby.signal")); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	// The presence of recovery.signal is what puts Postgres into recovery.
 	return os.WriteFile(filepath.Join(dir, "recovery.signal"), nil, 0o600)
 }
 
+// stripRestoreSettings removes every block restore added.
+func stripRestoreSettings(conf string) string {
+	var out []string
+	inside := false
+	for _, line := range strings.SplitAfter(conf, "\n") {
+		text := strings.TrimRight(line, "\r\n")
+		switch {
+		case strings.HasPrefix(text, settingsBegin):
+			inside = true
+			// Drop the blank line written before the block.
+			if n := len(out); n > 0 && strings.TrimSpace(out[n-1]) == "" {
+				out = out[:n-1]
+			}
+			continue
+		case inside && text == settingsEnd:
+			inside = false
+			continue
+		case inside:
+			// Blocks from older versions have no end line: they stop at the
+			// first line that is not one of ours.
+			if restoreSettingRe.MatchString(text) {
+				continue
+			}
+			inside = false
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "")
+}
+
+var restoreSettingRe = regexp.MustCompile(`^(restore_command|recovery_target_name|recovery_target_time|recovery_target_action|recovery_end_command) = `)
+
+// Cleanup removes the restore settings from a data directory whose recovery
+// is over. While recovery.signal is there, nothing is changed.
+func Cleanup(dir string) error {
+	if _, err := os.Stat(filepath.Join(dir, "recovery.signal")); !errors.Is(err, os.ErrNotExist) {
+		if err == nil {
+			return errors.New("the database is still in recovery; settings left in place")
+		}
+		return err
+	}
+	conf := filepath.Join(dir, "postgresql.auto.conf")
+	old, err := os.ReadFile(conf)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	cleaned := stripRestoreSettings(string(old))
+	if cleaned == string(old) {
+		return nil
+	}
+	return replaceFile(conf, cleaned)
+}
+
+// replaceFile swaps in new content atomically, readable by the owner only.
+func replaceFile(path, content string) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".pgbackupgo-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.WriteString(content)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
 // quote makes a Postgres configuration string literal.
-func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+func quote(s string) string {
+	return "'" + strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), "'", "''") + "'"
+}

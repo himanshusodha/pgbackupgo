@@ -50,7 +50,11 @@ That is why a URL for a role with `REPLICATION` is all pgbackupgo needs.
 | `internal/restore` | `MakePlan`: choose the backup chain for a target. `Execute`: download, combine, write the recovery config. `Points`, `Mark`. |
 | `internal/verify` | Check chunks (presence, or full hash) and WAL continuity. |
 | `internal/doctor` | Readiness checks with fixes, and the one-time setup text. |
-| `internal/daemon` | `pgbackupgo run`: streamers, scheduler, background jobs, HTTP API. |
+| `internal/daemon` | `pgbackupgo run`: streamers, scheduler, background jobs, HTTP API, WAL watch, metrics. |
+| `internal/lock` | The repository lock: numbered objects created with a conditional write, renewed, expiring. |
+| `internal/notify` | Webhook alerts, with secrets removed. |
+| `internal/pgserver` | Starts and stops a restored copy with the local Postgres programs. |
+| `internal/testrestore` | Restore the newest backup, start it, clean up. |
 | `cmd/pgbackupgo` | The CLI: flag parsing and output formatting only. |
 
 ## 4. Backups
@@ -132,6 +136,9 @@ the *plain* data. `Download` and `verify --deep` check it.
 <db>/wal/00000002.history              timeline history
 <db>/status.json                       streaming progress (flushed LSN and time)
 <db>/restore-points.json               named points from `mark`
+<db>/lock/000000000007.json            who may back up or delete right now
+<db>/test-restore-lock/…               same, for scheduled test restores
+<db>/test-restore.json                 outcome of the last test restore
 ```
 
 Backup IDs sort by time, and the last letter is the type: `20270104T020000F`, `…D`, `…I`.
@@ -141,6 +148,7 @@ Backup IDs sort by time, and the last letter is the type: `20270104T020000F`, `�
 - start/stop LSN and timeline
 - start/stop time
 - Postgres version, system id, segment size
+- tablespaces (object id and location on the server)
 - every archive with its chunks (key, size, stored size, SHA-256)
 
 ## 8. Restore (`restore/`)
@@ -158,8 +166,17 @@ Backup IDs sort by time, and the last letter is the type: `20270104T020000F`, `�
    - `restore_command = 'pgbackupgo --config … wal-fetch <db> %f %p'`
    - `recovery_target_time` or `recovery_target_name`
    - `recovery_target_action = 'promote'`
+   - `recovery_end_command = 'pgbackupgo recovery-done .'`, which removes these lines
+     once recovery is over
 
-   Then create `recovery.signal`.
+   Then create `recovery.signal` (and remove `standby.signal`, if the backup came from a
+   standby).
+
+   Tablespaces are unpacked outside the data directory, linked from `pg_tblspc`, and
+   `tablespace_map` is rewritten to the new places.
+
+   `wal-fetch` exits 1 only when a file is not stored. Any other failure exits 126, so
+   Postgres stops with an error instead of taking it for the end of WAL.
 4. **The user starts Postgres.** It fetches WAL segment by segment through pgbackupgo,
    replays up to the target, and promotes itself to a normal writable database on a new
    timeline.
@@ -180,8 +197,8 @@ until the user decides.
   A failing database is retried after 10 minutes, not every tick.
 - **Jobs** (`daemon/jobs.go`). Backups and restores for one database are exclusive
   (`409 Conflict` over the API). Jobs are in memory only. The repository is the record.
-- **Retention** (`repo/retention.go`), after every backup when `keep_full > 0`. It keeps the
-  newest N fulls and every backup built on them, then deletes:
+- **Retention** (`repo/retention.go`), after every backup when `keep_full` or `keep_days` is
+  set. It keeps what either rule wants (always the newest full), then deletes:
   - older backups, newest first, so a crash never leaves an orphaned child
   - WAL older than the oldest kept backup's start
   - partials whose full segment exists
@@ -217,13 +234,9 @@ bearer token compared in constant time. Long operations return `202` and a job t
 
 Not supported yet, in rough priority order:
 
-- **Tablespaces.** The backup stores them, but restore refuses to continue.
 - **Resumable backups.** A backup that fails restarts from the beginning.
-- **Upload bandwidth limits.** `max_rate_kb` only limits reading on the server.
 - **Agent mode.** Would run on the database host, or a standby, and read `PGDATA` with many
   parallel readers. That means faster multi-TB fulls and incrementals on any version.
 - **recover-table.** Would restore into a temporary instance and copy one table back.
-- **Scheduled test restores.**
-- **Alerts.** For example when WAL lag passes a threshold.
 - **Content-addressed chunks.** Would deduplicate data across full backups.
 - **Postgres 14 and older.** Their `BASE_BACKUP` protocol is different.

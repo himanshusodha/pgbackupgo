@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/himanshusodha/pgbackupgo/internal/config"
+	"github.com/himanshusodha/pgbackupgo/internal/lock"
 	"github.com/himanshusodha/pgbackupgo/internal/repo"
 	"github.com/himanshusodha/pgbackupgo/internal/restore"
 	"github.com/himanshusodha/pgbackupgo/internal/verify"
@@ -22,6 +24,7 @@ import (
 // start a job and answer 202 with the job; poll GET /api/v1/jobs/{id}.
 //
 //	GET  /healthz
+//	GET  /metrics                               Prometheus text format
 //	GET  /api/v1/databases
 //	GET  /api/v1/databases/{db}/backups
 //	POST /api/v1/databases/{db}/backups          {"type": "full|diff|incr"}
@@ -62,6 +65,8 @@ func (d *Daemon) Handler(jobCtx context.Context) http.Handler {
 		writeJSON(w, http.StatusOK, job)
 	})
 	mux.Handle("/api/", d.requireToken(api))
+	// Metrics name databases and their state: same protection as the API.
+	mux.Handle("GET /metrics", d.requireToken(http.HandlerFunc(d.metrics)))
 	return mux
 }
 
@@ -107,7 +112,7 @@ func (d *Daemon) jobHandler(jobCtx context.Context, start jobStarter) dbHandler 
 		switch {
 		case errors.As(err, &bad):
 			writeError(w, http.StatusBadRequest, err.Error())
-		case errors.Is(err, ErrBusy):
+		case errors.Is(err, ErrBusy) || errors.Is(err, lock.ErrHeld):
 			writeError(w, http.StatusConflict, err.Error())
 		case err != nil:
 			writeError(w, http.StatusInternalServerError, err.Error())
@@ -133,6 +138,7 @@ type schedule struct {
 	DiffEvery config.Duration `json:"diff_every"`
 	IncrEvery config.Duration `json:"incr_every"`
 	KeepFull  int             `json:"keep_full"`
+	KeepDays  int             `json:"keep_days"`
 }
 
 func (d *Daemon) listDatabases(w http.ResponseWriter, r *http.Request) {
@@ -140,7 +146,7 @@ func (d *Daemon) listDatabases(w http.ResponseWriter, r *http.Request) {
 	for _, db := range d.cfg.Databases {
 		st := databaseStatus{
 			Name:     db.Name,
-			Schedule: schedule{db.FullEvery, db.DiffEvery, db.IncrEvery, db.KeepFull},
+			Schedule: schedule{db.FullEvery, db.DiffEvery, db.IncrEvery, db.KeepFull, db.KeepDays},
 			BusyJob:  d.jobs.Busy(db.Name),
 		}
 		if s := d.streamer(db.Name); s != nil {
@@ -188,7 +194,7 @@ func (d *Daemon) createBackup(ctx context.Context, r *http.Request, db *config.D
 	if err != nil {
 		return Job{}, badRequest{err}
 	}
-	return d.startBackup(ctx, *db, typ, nil)
+	return d.startBackup(ctx, *db, typ, false, nil)
 }
 
 func (d *Daemon) restorePoints(w http.ResponseWriter, r *http.Request, db *config.Database) {
@@ -221,6 +227,8 @@ type restoreRequest struct {
 	Time      string `json:"time"` // RFC 3339; empty = latest
 	Name      string `json:"name"` // named restore point
 	TargetDir string `json:"target_dir"`
+	// TablespaceMapping moves tablespaces: old location → new directory.
+	TablespaceMapping map[string]string `json:"tablespace_mapping"`
 }
 
 func (req restoreRequest) target() (restore.Target, error) {
@@ -280,19 +288,28 @@ func (d *Daemon) startRestore(ctx context.Context, r *http.Request, db *config.D
 		return Job{}, badRequest{err}
 	}
 	return d.jobs.Start(ctx, "restore", db.Name, true, func(ctx context.Context) (any, error) {
-		err := restore.Execute(ctx, d.repo, plan, restore.Options{
-			TargetDir:      req.TargetDir,
-			RestoreCommand: restore.RestoreCommand(d.opts.Binary, d.cfg.Path(), db.Name),
-			Log:            d.log,
-		})
-		if err != nil {
+		opts := restore.Options{
+			TargetDir:          req.TargetDir,
+			RestoreCommand:     restore.RestoreCommand(d.opts.Binary, d.cfg.Path(), db.Name),
+			RecoveryEndCommand: restore.RecoveryEndCommand(d.opts.Binary),
+			TablespaceMapping:  req.TablespaceMapping,
+			Log:                d.log,
+		}
+		if d.cfg.Postgres.BinDir != "" {
+			opts.CombineBinary = filepath.Join(d.cfg.Postgres.BinDir, "pg_combinebackup")
+		}
+		if err := restore.Execute(ctx, d.repo, plan, opts); err != nil {
 			return nil, err
 		}
-		return map[string]any{
+		result := map[string]any{
 			"target_dir": req.TargetDir,
 			"plan":       plan,
 			"next_step":  fmt.Sprintf("pg_ctl -D %s -o \"-p 5440\" start", req.TargetDir),
-		}, nil
+		}
+		if env := d.cfg.EnvSecrets(); len(env) > 0 {
+			result["postgres_needs_env"] = env // names only
+		}
+		return result, nil
 	})
 }
 

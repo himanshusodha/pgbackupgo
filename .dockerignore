@@ -1,0 +1,5 @@
+.git
+bin
+*.toml
+!pgbackupgo.example.toml
+*.env

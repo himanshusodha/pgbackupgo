@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"sort"
 	"strings"
 
@@ -53,9 +54,28 @@ func NewS3(cfg S3Config) (*S3, error) {
 
 // Put uploads one object. S3 writes are atomic: an object appears whole or not at all.
 func (s *S3) Put(ctx context.Context, key string, data []byte) error {
-	_, err := s.client.PutObject(ctx, s.bucket, s.prefix+key, bytes.NewReader(data), int64(len(data)),
+	_, err := s.client.PutObject(ctx, s.bucket, s.prefix+key, throttle(ctx, bytes.NewReader(data)), int64(len(data)),
 		minio.PutObjectOptions{ContentType: "application/octet-stream"})
 	return err
+}
+
+// Create uploads key with "If-None-Match: *", which AWS S3, R2 and MinIO
+// honour. Stores that answer "not implemented" yield ErrUnsupported.
+func (s *S3) Create(ctx context.Context, key string, data []byte) (bool, error) {
+	opts := minio.PutObjectOptions{ContentType: "application/octet-stream"}
+	opts.SetMatchETagExcept("*")
+	_, err := s.client.PutObject(ctx, s.bucket, s.prefix+key, bytes.NewReader(data), int64(len(data)), opts)
+	if err == nil {
+		return true, nil
+	}
+	resp := minio.ToErrorResponse(err)
+	switch {
+	case resp.StatusCode == http.StatusPreconditionFailed || resp.StatusCode == http.StatusConflict:
+		return false, nil
+	case resp.StatusCode == http.StatusNotImplemented || resp.Code == "NotImplemented":
+		return false, ErrUnsupported
+	}
+	return false, err
 }
 
 // Get downloads one object.

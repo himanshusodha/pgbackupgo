@@ -1,0 +1,18 @@
+# Release builds: `goreleaser release` runs from .github/workflows/release.yml
+# when a v* tag is pushed.
+version: 2
+
+builds:
+  - main: ./cmd/pgbackupgo
+    env: [CGO_ENABLED=0]
+    goos: [linux, darwin]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags: ["-s -w -X main.version={{ .Tag }}"]
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - files: [LICENSE, README.md, pgbackupgo.example.toml]
+
+checksum:
+  name_template: checksums.txt

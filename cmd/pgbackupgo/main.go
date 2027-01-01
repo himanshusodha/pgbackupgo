@@ -10,9 +10,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -21,6 +26,9 @@ import (
 	"github.com/himanshusodha/pgbackupgo/internal/config"
 	"github.com/himanshusodha/pgbackupgo/internal/daemon"
 	"github.com/himanshusodha/pgbackupgo/internal/doctor"
+	"github.com/himanshusodha/pgbackupgo/internal/lock"
+	"github.com/himanshusodha/pgbackupgo/internal/pg"
+	"github.com/himanshusodha/pgbackupgo/internal/pgserver"
 	"github.com/himanshusodha/pgbackupgo/internal/repo"
 	"github.com/himanshusodha/pgbackupgo/internal/restore"
 	"github.com/himanshusodha/pgbackupgo/internal/verify"
@@ -44,17 +52,19 @@ Backup:
   run                             stream WAL, run scheduled backups, serve the HTTP API
   backup <db> [--type full|diff|incr]
   wal-stream <db>                 only stream WAL, in the foreground
+  slot drop <db> [--yes]          remove the replication slot, so the server stops keeping WAL
 
 Recovery:
   restore-points <db>             what you can restore to: window, backups, named points
   mark <db> <name>                create a named restore point on the live database
   restore <db> --to DIR [--time TIME | --name NAME] [--dry-run]
+          [--tablespace-mapping OLD=NEW]... [--start [--port N]]
   wal-fetch <db> <file> <dest>    used by Postgres (restore_command) during recovery
 
 Maintenance:
   list <db>                       list backups
   verify <db> [--deep]            check backups and WAL are complete
-  retention <db> [--keep-full N] [--dry-run]
+  retention <db> [--keep-full N] [--keep-days N] [--dry-run]
   version
 
 The config file defaults to ./pgbackupgo.toml, or $PGBACKUPGO_CONFIG.
@@ -63,19 +73,42 @@ Add --json to restore-points, list, verify and doctor for machine-readable outpu
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
-		var silent exitError
-		if !errors.As(err, &silent) {
+		var exit exitError
+		if !errors.As(err, &exit) {
 			fmt.Fprintln(os.Stderr, "error:", err)
+			os.Exit(1)
 		}
-		os.Exit(1)
+		if exit.err != nil {
+			fmt.Fprintln(os.Stderr, "error:", exit.err)
+		}
+		os.Exit(exit.code)
 	}
 }
 
-// exitError ends the program with status 1 without printing anything
-// (wal-fetch uses it: "file not found" is normal during recovery).
-type exitError struct{}
+// exitError ends the program with a given status. err, if set, is printed.
+type exitError struct {
+	code int
+	err  error
+}
 
-func (exitError) Error() string { return "exit 1" }
+func (e exitError) Error() string { return fmt.Sprintf("exit %d: %v", e.code, e.err) }
+
+// walFetchBroken is the exit status when WAL cannot be fetched for any reason
+// other than "there is none". Postgres reads 1-125 as "end of WAL" and would
+// open the database early, silently missing data; above 125 it stops recovery
+// with an error, and recovery can be restarted once the cause is fixed.
+const walFetchBroken = 126
+
+// buildVersion is the version stamped at build time, or the module version
+// for `go install`.
+func buildVersion() string {
+	if version == "dev" {
+		if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+			return info.Main.Version
+		}
+	}
+	return version
+}
 
 func run(args []string) error {
 	global := flag.NewFlagSet("pgbackupgo", flag.ContinueOnError)
@@ -94,13 +127,22 @@ func run(args []string) error {
 	}
 	cmd, rest := global.Arg(0), global.Args()[1:]
 
+	// These two are run by Postgres itself, so they keep to its rules.
+	switch cmd {
+	case "wal-fetch":
+		return cmdWALFetch(*configPath, rest)
+	case "recovery-done":
+		cmdRecoveryDone(rest)
+		return nil
+	}
+
 	// Commands that don't need a config file.
 	switch cmd {
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 		return nil
 	case "version":
-		fmt.Println("pgbackupgo", version)
+		fmt.Println("pgbackupgo", buildVersion())
 		return nil
 	case "keygen":
 		return cmdKeygen()
@@ -131,8 +173,8 @@ func run(args []string) error {
 		return cmdMark(ctx, cfg, rest)
 	case "restore":
 		return cmdRestore(ctx, cfg, rest)
-	case "wal-fetch":
-		return cmdWALFetch(ctx, cfg, rest)
+	case "slot":
+		return cmdSlot(ctx, cfg, rest)
 	case "list":
 		return cmdList(ctx, cfg, rest)
 	case "verify":
@@ -264,6 +306,7 @@ func cmdDoctor(ctx context.Context, cfg *config.Config, args []string) error {
 		return err
 	}
 	report := map[string][]doctor.Check{"repository": doctor.CheckRepo(ctx, r)}
+	report["repository"] = append(report["repository"], doctor.CheckConfig(ctx, cfg)...)
 	for _, n := range names {
 		db, err := cfg.Database(n)
 		if err != nil {
@@ -308,7 +351,7 @@ func cmdRun(ctx context.Context, cfg *config.Config) error {
 	if err != nil {
 		return err
 	}
-	d := daemon.New(cfg, r, daemon.Options{Log: logger(), Binary: binary})
+	d := daemon.New(cfg, r, daemon.Options{Log: logger(), Binary: binary, Version: buildVersion()})
 	return d.Run(ctx)
 }
 
@@ -327,6 +370,11 @@ func cmdBackup(ctx context.Context, cfg *config.Config, args []string) error {
 	if err != nil {
 		return err
 	}
+	l, ctx, err := lock.Acquire(ctx, r.Store, lock.Prefix(db.Name), "manual backup", lock.Options{})
+	if err != nil {
+		return err
+	}
+	defer releaseLock(l)
 	b, err := backup.Run(ctx, r, *db, backup.Options{
 		Type: typ, FastCheckpoint: *cfg.Backup.FastCheckpoint, MaxRateKB: cfg.Backup.MaxRateKB, Log: logger(),
 	})
@@ -411,12 +459,30 @@ func cmdMark(ctx context.Context, cfg *config.Config, args []string) error {
 	return nil
 }
 
+// mappingFlag collects repeated --tablespace-mapping OLD=NEW arguments.
+type mappingFlag map[string]string
+
+func (m mappingFlag) String() string { return "" }
+
+func (m mappingFlag) Set(v string) error {
+	old, dest, err := restore.ParseMapping(v)
+	if err != nil {
+		return err
+	}
+	m[old] = dest
+	return nil
+}
+
 func cmdRestore(ctx context.Context, cfg *config.Config, args []string) error {
 	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
 	to := fs.String("to", "", "new data directory to restore into (must not exist or be empty)")
 	at := fs.String("time", "", "restore to this moment, e.g. \"2027-01-04 14:32:00\"")
 	name := fs.String("name", "", "restore to a named restore point")
 	dryRun := fs.Bool("dry-run", false, "only show the plan")
+	start := fs.Bool("start", false, "start Postgres on the restored copy and wait until it is ready")
+	port := fs.Int("port", 5440, "port for --start")
+	mapping := mappingFlag{}
+	fs.Var(mapping, "tablespace-mapping", "restore the tablespace at OLD into NEW (OLD=NEW, repeatable)")
 	pos, err := parseArgs(fs, args, 1)
 	if err != nil {
 		return err
@@ -448,33 +514,80 @@ func cmdRestore(ctx context.Context, cfg *config.Config, args []string) error {
 	if *to == "" {
 		return errors.New("--to DIR is required (a new directory for the restored database)")
 	}
+	dir, err := filepath.Abs(*to)
+	if err != nil {
+		return err
+	}
+
+	// Find out that --start cannot work before downloading anything.
+	tools := pgserver.Tools{BinDir: cfg.Postgres.BinDir}
+	if *start {
+		if err := tools.CheckVersion(ctx, plan.PGVersion/10000); err != nil {
+			return err
+		}
+		l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(*port)))
+		if err != nil {
+			return fmt.Errorf("port %d is not free, pick another with --port: %w", *port, err)
+		}
+		l.Close()
+	}
+	if env := cfg.EnvSecrets(); len(env) > 0 && !*start {
+		fmt.Fprintf(os.Stderr, "\nIMPORTANT: Postgres fetches WAL by running pgbackupgo, and needs these environment\n"+
+			"variables when you start it: %s\n"+
+			"Start it from a shell that has them, or keep the secrets in files instead\n"+
+			"(repo.encryption_key_file, repo.s3.access_key_file, repo.s3.secret_key_file).\n\n", strings.Join(env, ", "))
+	}
 
 	binary, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	if cfg.Repo.EncryptionKey == "" && os.Getenv(config.EncryptionKeyEnv) != "" {
-		fmt.Fprintln(os.Stderr, "note: the encryption key comes from the environment; Postgres must see "+
-			config.EncryptionKeyEnv+" too when it runs restore_command.")
+	opts := restore.Options{
+		TargetDir:          dir,
+		RestoreCommand:     restore.RestoreCommand(binary, cfg.Path(), pos[0]),
+		RecoveryEndCommand: restore.RecoveryEndCommand(binary),
+		TablespaceMapping:  mapping,
+		Log:                logger(),
 	}
-	err = restore.Execute(ctx, r, plan, restore.Options{
-		TargetDir:      *to,
-		RestoreCommand: restore.RestoreCommand(binary, cfg.Path(), pos[0]),
-		Log:            logger(),
-	})
-	if err != nil {
-		return err
+	if cfg.Postgres.BinDir != "" {
+		opts.CombineBinary = filepath.Join(cfg.Postgres.BinDir, "pg_combinebackup")
+	}
+	if err := restore.Execute(ctx, r, plan, opts); err != nil {
+		return envHint(cfg, err)
+	}
+
+	logFile := filepath.Join(dir, "restore.log")
+	if *start {
+		fmt.Printf("starting Postgres on port %d and replaying WAL (log: %s)\n", *port, logFile)
+		err := pgserver.Start(ctx, tools, pgserver.Options{DataDir: dir, Port: *port, LogFile: logFile})
+		if err != nil {
+			return fmt.Errorf("%w\nthe restored files are in %s; the server may still be running: "+
+				"stop it with pg_ctl -D %s stop", err, dir, dir)
+		}
+		if err := restore.Cleanup(dir); err != nil {
+			fmt.Fprintln(os.Stderr, "warning: restore settings not removed:", err)
+		}
+		fmt.Printf(`
+The restored database is open. It accepts connections from this machine only,
+with the same roles and passwords as the original:
+
+  postgres://127.0.0.1:%d/postgres
+
+Stop it with: pg_ctl -D %s stop
+Your original database was not touched.
+`, *port, dir)
+		return nil
 	}
 	fmt.Printf(`
 Restored files are ready in %[1]s.
 
 Start Postgres %[2]d on it (pick a free port) and it replays WAL up to the target by itself:
 
-  pg_ctl -D %[1]s -o "-p 5440" -l %[1]s/restore.log start
+  pg_ctl -D %[1]s -o "-p 5440" -l %[3]s start
 
-Watch %[1]s/restore.log; when it says "database system is ready to accept connections"
+Watch %[3]s; when it says "database system is ready to accept connections"
 the restored database is open. Your original database was not touched.
-`, *to, plan.PGVersion/10000)
+`, dir, plan.PGVersion/10000, logFile)
 	return nil
 }
 
@@ -491,6 +604,9 @@ func printPlan(p *restore.Plan) {
 		fmt.Printf("  %d. %-4s %s  finished %s  (%s, download %s)\n",
 			i+1, s.Type, s.BackupID, fmtTime(s.StopTime), humanBytes(s.Size), humanBytes(s.Stored))
 	}
+	for _, t := range p.Tablespaces {
+		fmt.Printf("     tablespace %d, was at %s\n", t.OID, t.Location)
+	}
 	fmt.Printf("  %d. replay WAL up to the target (WAL stored until %s)\n", len(p.Steps)+1, fmtTime(p.WALUntil))
 	fmt.Printf("download %s, needs about %s of disk", humanBytes(p.DownloadBytes), humanBytes(p.RestoredBytes))
 	if p.NeedsCombine {
@@ -499,19 +615,107 @@ func printPlan(p *restore.Plan) {
 	fmt.Println()
 }
 
-func cmdWALFetch(ctx context.Context, cfg *config.Config, args []string) error {
+// cmdWALFetch is Postgres's restore_command. It deliberately handles no
+// signals: Postgres must see it die from the one that stops the server.
+func cmdWALFetch(configPath string, args []string) error {
+	broken := func(err error) error { return exitError{walFetchBroken, err} }
 	if len(args) != 3 {
-		return errors.New("usage: wal-fetch <db> <file> <dest>")
+		return broken(errors.New("usage: wal-fetch <db> <file> <dest>"))
+	}
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return broken(err)
 	}
 	r, err := repo.Open(cfg)
 	if err != nil {
-		return err
+		return broken(envHint(cfg, err))
 	}
-	err = wal.Fetch(ctx, r, args[0], args[1], args[2])
-	if errors.Is(err, wal.ErrNotFound) {
-		return exitError{} // normal at the end of recovery: tell Postgres quietly
+	err = wal.Fetch(context.Background(), r, args[0], args[1], args[2])
+	switch {
+	case errors.Is(err, wal.ErrNotFound):
+		return exitError{code: 1} // normal at the end of recovery: tell Postgres quietly
+	case err != nil:
+		return broken(envHint(cfg, err))
+	}
+	return nil
+}
+
+// envHint adds the likely cause to a repository error: the config uses
+// environment variables that this process does not have.
+func envHint(cfg *config.Config, err error) error {
+	if unset := cfg.UnsetEnv(); len(unset) > 0 {
+		return fmt.Errorf("%w (the [repo] settings use %s, not set here: Postgres needs it too when it runs "+
+			"wal-fetch; set it, or use the *_file settings)", err, strings.Join(unset, ", "))
 	}
 	return err
+}
+
+// cmdRecoveryDone is Postgres's recovery_end_command. A failure here must not
+// stop the database from opening, so it only warns.
+func cmdRecoveryDone(args []string) {
+	if len(args) != 1 {
+		fmt.Fprintln(os.Stderr, "usage: recovery-done <data directory>")
+		return
+	}
+	if err := restore.Cleanup(args[0]); err != nil {
+		fmt.Fprintln(os.Stderr, "warning: restore settings not removed:", err)
+	}
+}
+
+func cmdSlot(ctx context.Context, cfg *config.Config, args []string) error {
+	fs := flag.NewFlagSet("slot", flag.ContinueOnError)
+	yes := fs.Bool("yes", false, "do not ask for confirmation")
+	pos, err := parseArgs(fs, args, 2)
+	if err != nil {
+		return err
+	}
+	if pos[0] != "drop" {
+		return fmt.Errorf("unknown slot command %q: use `slot drop <db>`", pos[0])
+	}
+	db, err := cfg.Database(pos[1])
+	if err != nil {
+		return err
+	}
+	conn, err := pg.ConnectReplication(ctx, db.URL)
+	if err != nil {
+		return err
+	}
+	defer conn.Close(context.Background())
+	slot, err := pg.ReadSlot(ctx, conn, db.Slot)
+	if err != nil {
+		return err
+	}
+	if !slot.Exists {
+		fmt.Printf("there is no replication slot %s\n", db.Slot)
+		return nil
+	}
+	if !*yes {
+		fmt.Printf("Dropping slot %s lets the server delete WAL that may not be backed up yet.\n"+
+			"Restores cannot cross that gap: take a new full backup afterwards.\n", db.Slot)
+		if !confirm(os.Stdin, os.Stdout, db.Slot) {
+			return errors.New("not dropped")
+		}
+	}
+	// The server itself refuses to drop a slot that is in use.
+	if err := pg.DropSlot(ctx, conn, db.Slot); err != nil {
+		return err
+	}
+	fmt.Printf("dropped replication slot %s\n", db.Slot)
+	return nil
+}
+
+// confirm asks the user to type word.
+func confirm(in io.Reader, out io.Writer, word string) bool {
+	fmt.Fprintf(out, "Type %s to confirm: ", word)
+	var answer string
+	_, _ = fmt.Fscanln(in, &answer)
+	return answer == word
+}
+
+func releaseLock(l *lock.Lock) {
+	if err := l.Release(); err != nil {
+		fmt.Fprintln(os.Stderr, "warning:", err)
+	}
 }
 
 func cmdList(ctx context.Context, cfg *config.Config, args []string) error {
@@ -593,6 +797,7 @@ func cmdVerify(ctx context.Context, cfg *config.Config, args []string) error {
 func cmdRetention(ctx context.Context, cfg *config.Config, args []string) error {
 	fs := flag.NewFlagSet("retention", flag.ContinueOnError)
 	keep := fs.Int("keep-full", -1, "full backups to keep (default: keep_full from the config)")
+	keepDays := fs.Int("keep-days", -1, "days to stay restorable (default: keep_days from the config)")
 	dryRun := fs.Bool("dry-run", false, "only show what would be deleted")
 	pos, err := parseArgs(fs, args, 1)
 	if err != nil {
@@ -605,8 +810,12 @@ func cmdRetention(ctx context.Context, cfg *config.Config, args []string) error 
 	if *keep < 0 {
 		*keep = db.KeepFull
 	}
-	if *keep == 0 {
-		fmt.Println("keep_full is 0: every backup is kept. Pass --keep-full N or set keep_full in the config.")
+	if *keepDays < 0 {
+		*keepDays = db.KeepDays
+	}
+	policy := repo.Policy{KeepFull: *keep, KeepDays: *keepDays}
+	if policy.Unlimited() {
+		fmt.Println("keep_full and keep_days are 0: every backup is kept. Pass --keep-full N or --keep-days N, or set one in the config.")
 		return nil
 	}
 
@@ -620,9 +829,16 @@ func cmdRetention(ctx context.Context, cfg *config.Config, args []string) error 
 		if err != nil {
 			return err
 		}
-		plan = repo.PlanRetention(backups, walNames, *keep)
-	} else if plan, err = r.ApplyRetention(ctx, db.Name, *keep, time.Now()); err != nil {
-		return err
+		plan = repo.PlanRetention(backups, walNames, policy, time.Now())
+	} else {
+		l, ctx, err := lock.Acquire(ctx, r.Store, lock.Prefix(db.Name), "manual retention", lock.Options{})
+		if err != nil {
+			return err
+		}
+		defer releaseLock(l)
+		if plan, err = r.ApplyRetention(ctx, db.Name, policy, time.Now()); err != nil {
+			return err
+		}
 	}
 
 	verb := "deleted"

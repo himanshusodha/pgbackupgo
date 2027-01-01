@@ -9,6 +9,7 @@ package pg
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -216,8 +217,55 @@ func EnsureSlot(ctx context.Context, conn *pgconn.PgConn, name string) (bool, er
 	return true, nil
 }
 
+// ErrSlotActive means the slot is in use and cannot be dropped.
+var ErrSlotActive = errors.New("the replication slot is in use: stop `pgbackupgo run` (and wal-stream) first")
+
+// SlotUsage says how much WAL the server is holding for a slot.
+type SlotUsage struct {
+	Exists bool
+	Lost   bool   // the server gave the slot up (max_slot_wal_keep_size): WAL is gone
+	Held   uint64 // bytes of WAL kept because of this slot
+}
+
+// usage computes SlotUsage from the slot and the server's WAL position.
+func usage(s Slot, position uint64) SlotUsage {
+	u := SlotUsage{Exists: s.Exists, Lost: s.Exists && s.RestartLSN == 0}
+	if s.RestartLSN != 0 && position > s.RestartLSN {
+		u.Held = position - s.RestartLSN
+	}
+	return u
+}
+
+// MeasureSlot connects to the server and reports on the slot. It needs only a
+// replication connection.
+func MeasureSlot(ctx context.Context, url, name string) (SlotUsage, error) {
+	conn, err := ConnectReplication(ctx, url)
+	if err != nil {
+		return SlotUsage{}, err
+	}
+	defer conn.Close(context.Background())
+	sys, err := pglogrepl.IdentifySystem(ctx, conn)
+	if err != nil {
+		return SlotUsage{}, fmt.Errorf("IDENTIFY_SYSTEM: %w", err)
+	}
+	slot, err := ReadSlot(ctx, conn, name)
+	if err != nil {
+		return SlotUsage{}, err
+	}
+	return usage(slot, uint64(sys.XLogPos)), nil
+}
+
 // DropSlot removes the slot, so the server stops keeping WAL for us.
 func DropSlot(ctx context.Context, conn *pgconn.PgConn, name string) error {
 	_, err := Query(ctx, conn, "DROP_REPLICATION_SLOT "+name)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "55006" { // object_in_use
+		return ErrSlotActive
+	}
 	return err
+}
+
+// IsStandby reports whether the server behind conn is a hot standby.
+func IsStandby(conn *pgconn.PgConn) bool {
+	return conn.ParameterStatus("in_hot_standby") == "on"
 }

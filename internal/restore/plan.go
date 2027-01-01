@@ -44,6 +44,9 @@ type Plan struct {
 	WALUntil      time.Time `json:"wal_until"`      // newest WAL in the repository
 	PGVersion     int       `json:"pg_version"`     // restore with this Postgres major
 
+	// Tablespaces of the chosen backup. Restore can put each one elsewhere.
+	Tablespaces []repo.Tablespace `json:"tablespaces,omitempty"`
+
 	chain []repo.Backup
 }
 
@@ -114,6 +117,7 @@ func MakePlan(ctx context.Context, r *repo.Repo, db string, target Target) (*Pla
 	plan.RestoredBytes = plan.chain[0].Size()
 	plan.NeedsCombine = len(plan.chain) > 1
 	plan.PGVersion = chosen.PGVersion
+	plan.Tablespaces = chosen.Tablespaces
 	return plan, nil
 }
 

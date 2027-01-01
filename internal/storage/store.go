@@ -37,3 +37,14 @@ type Store interface {
 	// Delete removes key. Deleting a missing key is not an error.
 	Delete(ctx context.Context, key string) error
 }
+
+// ErrUnsupported means the store cannot do a conditional write.
+var ErrUnsupported = errors.New("storage: conditional writes are not supported")
+
+// Creator is a Store that can write a key only if it does not exist yet, as
+// one atomic step. The repository lock is built on it.
+type Creator interface {
+	// Create writes data under key and returns true, or returns false and
+	// leaves the object alone when the key already exists.
+	Create(ctx context.Context, key string, data []byte) (bool, error)
+}

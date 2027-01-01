@@ -16,13 +16,14 @@ Backups, restores and verification take time. Each one starts a **job**:
 | Method | Path | Body | Answer |
 | --- | --- | --- | --- |
 | GET | `/healthz` | | `{"status":"ok"}` |
+| GET | `/metrics` | | Prometheus text format (needs the token when one is set) |
 | GET | `/api/v1/databases` | | every database: streaming status, last backup, schedule |
 | GET | `/api/v1/databases/{db}/backups` | | list of backups |
 | POST | `/api/v1/databases/{db}/backups` | `{"type":"full\|diff\|incr"}` | 202 + job |
 | GET | `/api/v1/databases/{db}/restore-points` | | recovery window, backups, named points |
 | POST | `/api/v1/databases/{db}/restore-points` | `{"name":"before-migration"}` | 201 + the point |
 | POST | `/api/v1/databases/{db}/restore-plan` | `{"time":"RFC3339"}` or `{"name":"..."}` | the plan (nothing is changed) |
-| POST | `/api/v1/databases/{db}/restore` | `{"target_dir":"/path", "time" or "name"}` | 202 + job |
+| POST | `/api/v1/databases/{db}/restore` | `{"target_dir":"/path", "time" or "name", "tablespace_mapping":{"/old":"/new"}}` | 202 + job |
 | POST | `/api/v1/databases/{db}/verify` | `{"deep":false}` | 202 + job |
 | GET | `/api/v1/jobs` | | recent jobs, newest first |
 | GET | `/api/v1/jobs/{id}` | | one job |
@@ -31,7 +32,7 @@ Errors come back as `{"error": "message"}` with one of these statuses:
 
 - **400:** bad request
 - **404:** unknown database or job
-- **409:** busy
+- **409:** busy (also when another process holds the repository lock)
 - **422:** the target is outside the recovery window
 - **502:** the database could not be reached
 

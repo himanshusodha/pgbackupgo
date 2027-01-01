@@ -7,6 +7,7 @@ package doctor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -16,7 +17,9 @@ import (
 
 	"github.com/himanshusodha/pgbackupgo/internal/config"
 	"github.com/himanshusodha/pgbackupgo/internal/pg"
+	"github.com/himanshusodha/pgbackupgo/internal/pgserver"
 	"github.com/himanshusodha/pgbackupgo/internal/repo"
+	"github.com/himanshusodha/pgbackupgo/internal/storage"
 )
 
 // Status of one check.
@@ -117,6 +120,45 @@ func CheckDatabase(ctx context.Context, db config.Database) []Check {
 	}
 
 	checks = append(checks, slotCheck(ctx, conn, db))
+	if pg.IsStandby(conn) {
+		checks = append(checks, standbyChecks(info.ServerVersion, show("full_page_writes"))...)
+	}
+	return checks
+}
+
+// standbyChecks says what works when the URL points at a hot standby.
+func standbyChecks(version int, fullPageWrites string) []Check {
+	works := "full backups and WAL streaming"
+	if version >= pg.IncrementalVersion {
+		works += "; diff/incr need summarize_wal = on on this standby"
+	}
+	checks := []Check{{Name: "standby", Status: Warn,
+		Detail: "backing up from a standby: " + works + ". A backup fails if the standby is promoted while it runs",
+		Fix:    "`mark` (named restore points) only works against the primary; keep full_page_writes on there"}}
+	if fullPageWrites == "off" {
+		checks = append(checks, Check{Name: "full_page_writes", Status: Fail, Detail: "off: backups from a standby are refused",
+			Fix: "ALTER SYSTEM SET full_page_writes = on; on the primary, then reload both"})
+	}
+	return checks
+}
+
+// CheckConfig looks at settings that only matter later, during a restore.
+func CheckConfig(ctx context.Context, cfg *config.Config) []Check {
+	var checks []Check
+	if env := cfg.EnvSecrets(); len(env) > 0 {
+		checks = append(checks, Check{Name: "restore secrets", Status: Warn,
+			Detail: "only in the environment: " + strings.Join(env, ", "),
+			Fix:    "Postgres needs them too while restoring; or use repo.encryption_key_file and repo.s3.*_key_file"})
+	}
+	if cfg.TestRestore.Every.Duration > 0 {
+		c := Check{Name: "test restore", Status: OK, Detail: "every " + cfg.TestRestore.Every.String()}
+		for _, tool := range []string{"pg_ctl", "pg_controldata"} {
+			if _, err := (pgserver.Tools{BinDir: cfg.Postgres.BinDir}).Path(tool); err != nil {
+				c = Check{Name: "test restore", Status: Fail, Detail: err.Error(), Fix: "install Postgres or set postgres.bin_dir"}
+			}
+		}
+		checks = append(checks, c)
+	}
 	return checks
 }
 
@@ -167,7 +209,32 @@ func CheckRepo(ctx context.Context, r *repo.Repo) []Check {
 		checks = append(checks, Check{Name: "encryption", Status: Warn, Detail: "backups are not encrypted",
 			Fix: "set repo.encryption_key (generate one with `pgbackupgo keygen`) and store a copy somewhere safe"})
 	}
-	return checks
+	return append(checks, lockCheck(ctx, r))
+}
+
+// lockCheck sees whether the store refuses to overwrite on request. The
+// repository lock is only exact when it does.
+func lockCheck(ctx context.Context, r *repo.Repo) Check {
+	bestEffort := Check{Name: "repository lock", Status: Warn,
+		Detail: "this store has no conditional writes: the lock is best effort, so run only one pgbackupgo per database"}
+	c, ok := r.Store.(storage.Creator)
+	if !ok {
+		return bestEffort
+	}
+	key := fmt.Sprintf("doctor/lock-%d", time.Now().UnixNano())
+	defer func() { _ = r.Store.Delete(ctx, key) }()
+	first, err := c.Create(ctx, key, []byte("1"))
+	var second bool
+	if err == nil {
+		second, err = c.Create(ctx, key, []byte("2"))
+	}
+	switch {
+	case errors.Is(err, storage.ErrUnsupported) || (err == nil && (!first || second)):
+		return bestEffort
+	case err != nil:
+		return Check{Name: "repository lock", Status: Fail, Detail: err.Error(), Fix: "check permissions on the repository"}
+	}
+	return Check{Name: "repository lock", Status: OK, Detail: "conditional writes work"}
 }
 
 // SetupInstructions returns the exact steps to run once on the database

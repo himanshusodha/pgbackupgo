@@ -14,6 +14,11 @@ installed on the database server.
 - **Setup help:** `setup` prints the exact SQL to paste, and `doctor` tells you what to fix.
 - **An HTTP API** to watch, trigger backups and run restores.
 
+## Install
+
+Download a binary from the releases page, build the image with the
+[Dockerfile](Dockerfile), or use Go as below. `pgbackupgo version` says what you run.
+
 ## Quick start
 
 ```sh
@@ -202,7 +207,9 @@ pgbackupgo --config /etc/pgbackupgo.toml verify <app> --deep
 ```
 
 Healthy: `WAL stored up to ... updated` shows seconds ago, and the newest backup
-is from today or yesterday. Times are UTC. Nothing alerts you if it stops.
+is from today or yesterday. Times are UTC. Set up [alerts](docs/OPERATIONS.md) to be
+told about failures. A tool that is not running cannot alert, so also monitor that
+it is up (for example by scraping `/metrics`).
 
 ### 6. Practice restore (do this before you rely on it)
 
@@ -253,10 +260,11 @@ systemctl disable --now pgbackupgo
 ```
 
 A stopped tool leaves its replication slot, so Postgres keeps WAL for it (up to
-`max_slot_wal_keep_size`). If it will not run again, drop the slot:
+`max_slot_wal_keep_size`). If it will not run again, drop the slot (after stopping
+the service; it asks you to confirm, or pass `--yes`):
 
-```sql
-SELECT pg_drop_replication_slot('pgbackupgo_<app>');
+```sh
+pgbackupgo --config /etc/pgbackupgo.toml slot drop <app>
 ```
 
 ## Getting data back
@@ -267,6 +275,36 @@ pgbackupgo restore shop --time "2027-01-04 14:31:50" --dry-run        # what wil
 pgbackupgo restore shop --time "2027-01-04 14:31:50" --to /restore/shop
 pg_ctl -D /restore/shop -o "-p 5440" start                            # replays WAL, opens
 ```
+
+Or let `restore` start it and wait until it is open (needs the Postgres programs of the
+same major version):
+
+```sh
+pgbackupgo restore shop --to /restore/shop --start --port 5440
+```
+
+Once the restored copy is open, the restore settings are removed from its
+`postgresql.auto.conf`.
+
+**Secrets.** Postgres fetches WAL by running `pgbackupgo wal-fetch`, so it must be able
+to reach the repository too. If the encryption key or S3 keys are only in environment
+variables, start Postgres with those variables (`--start` does this for you), or keep
+them in files that the Postgres user can read:
+
+```toml
+[repo]
+encryption_key_file = "/etc/pgbackupgo.key"
+[repo.s3]
+access_key_file = "/etc/pgbackupgo.s3-access"
+secret_key_file = "/etc/pgbackupgo.s3-secret"
+```
+
+When the repository cannot be read, recovery now stops with an error. Fix the cause and
+start Postgres again.
+
+**Tablespaces** are restored to `<dir>-tablespaces/<oid>` unless you say otherwise with
+`--tablespace-mapping /old/path=/new/path` (repeatable). A restore never writes to the
+old location unless you map it there.
 
 Before a risky change, run `pgbackupgo mark shop before-migration`. Later you can use
 `--name before-migration` instead of a time.
@@ -285,6 +323,7 @@ Before a risky change, run `pgbackupgo mark shop before-migration`. Later you ca
 
 - [Setup manual](docs/SETUP.md): install, prepare the server, run under systemd
 - [HTTP API](docs/API.md)
+- [Operations: alerts, metrics, retention, test restores](docs/OPERATIONS.md)
 - [Runbook: undo a mistake](docs/runbooks/undo-a-mistake.md)
 - [Runbook: the server is gone](docs/runbooks/server-lost.md)
 - [Architecture](docs/ARCHITECTURE.md): how the code works, in reading order
@@ -304,4 +343,4 @@ go test -tags integration ./test/integration -v       # end-to-end, needs Postgr
 
 ## License
 
-To be decided before the first release.
+[Apache-2.0](LICENSE). See [CONTRIBUTING.md](CONTRIBUTING.md).

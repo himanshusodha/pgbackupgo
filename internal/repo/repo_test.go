@@ -188,7 +188,7 @@ func TestIncompleteBackups(t *testing.T) {
 		t.Fatalf("IncompleteBackups = %v, %v", ids, err)
 	}
 	// Retention removes it because it is older than a day.
-	plan, err := r.ApplyRetention(ctx, "db", 0, time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC))
+	plan, err := r.ApplyRetention(ctx, "db", Policy{}, time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC))
 	if err != nil || len(plan.Incomplete) != 1 {
 		t.Fatalf("plan = %+v, %v", plan, err)
 	}
@@ -216,7 +216,7 @@ func TestPlanRetention(t *testing.T) {
 		"00000002.history",
 	}
 
-	plan := PlanRetention(backups, wal, 2)
+	plan := PlanRetention(backups, wal, Policy{KeepFull: 2}, time.Now())
 	ids := func(bs []Backup) (out []string) {
 		for _, b := range bs {
 			out = append(out, b.ID)
@@ -235,11 +235,11 @@ func TestPlanRetention(t *testing.T) {
 	}
 
 	// keepFull = 0 keeps every backup with a valid chain.
-	if all := PlanRetention(backups[:5], wal, 0); len(all.Delete) != 0 {
+	if all := PlanRetention(backups[:5], wal, Policy{}, time.Now()); len(all.Delete) != 0 {
 		t.Errorf("keep all deleted %v", ids(all.Delete))
 	}
 	// No backups: never delete WAL.
-	if p := PlanRetention(nil, wal, 1); len(p.DeleteWAL) != 0 {
+	if p := PlanRetention(nil, wal, Policy{KeepFull: 1}, time.Now()); len(p.DeleteWAL) != 0 {
 		t.Errorf("deleted WAL with no backups: %v", p.DeleteWAL)
 	}
 }

@@ -15,18 +15,30 @@ type RetentionPlan struct {
 	Incomplete []string // interrupted backups older than a day
 }
 
-// PlanRetention decides what to delete when keeping the newest keepFull
-// full backups.
+// Policy says how much to keep. Both zero keeps everything; with both set, a
+// backup is kept when either rule wants it.
+type Policy struct {
+	KeepFull int // newest N full backups
+	KeepDays int // whatever a restore into the last N days needs
+}
+
+// Unlimited reports whether the policy never deletes a backup.
+func (p Policy) Unlimited() bool { return p.KeepFull <= 0 && p.KeepDays <= 0 }
+
+// PlanRetention decides what to delete under policy p at time now.
 //
 // Rules:
-//   - keepFull <= 0 keeps every backup.
+//   - An unlimited policy keeps every backup.
+//   - The newest full backup is never deleted.
+//   - KeepDays keeps each full with a backup that finished inside the window,
+//     plus the one a restore to the very start of the window builds on.
 //   - A differential or incremental is kept exactly when the full backup at
 //     the root of its chain is kept. Deleting a parent would make children
 //     impossible to restore.
 //   - WAL older than the oldest kept backup's start is deleted: nothing can
 //     use it any more. History files are always kept (they are tiny).
 //   - A ".partial" segment whose complete segment also exists is stale.
-func PlanRetention(backups []Backup, walNames []string, keepFull int) RetentionPlan {
+func PlanRetention(backups []Backup, walNames []string, p Policy, now time.Time) RetentionPlan {
 	var plan RetentionPlan
 
 	// Which full backups survive?
@@ -39,8 +51,28 @@ func PlanRetention(backups []Backup, walNames []string, keepFull int) RetentionP
 	sort.Slice(fulls, func(i, j int) bool { return fulls[i].ID < fulls[j].ID })
 	keptFull := map[string]bool{}
 	for i, f := range fulls {
-		if keepFull <= 0 || i >= len(fulls)-keepFull {
+		if p.Unlimited() || (p.KeepFull > 0 && i >= len(fulls)-p.KeepFull) || i == len(fulls)-1 {
 			keptFull[f.ID] = true
+		}
+	}
+	if p.KeepDays > 0 {
+		cutoff := now.Add(-time.Duration(p.KeepDays) * 24 * time.Hour)
+		var anchor *Backup // newest backup finished before the window starts
+		for i := range backups {
+			b := &backups[i]
+			chain, err := Chain(backups, b.ID)
+			if err != nil {
+				continue
+			}
+			if !b.StopTime.Before(cutoff) {
+				keptFull[chain[0].ID] = true
+			} else if anchor == nil || b.StopTime.After(anchor.StopTime) {
+				anchor = b
+			}
+		}
+		if anchor != nil {
+			chain, _ := Chain(backups, anchor.ID)
+			keptFull[chain[0].ID] = true
 		}
 	}
 
@@ -101,7 +133,7 @@ func staleWAL(kept []Backup, walNames []string) []string {
 }
 
 // ApplyRetention computes the plan for db and deletes what it says.
-func (r *Repo) ApplyRetention(ctx context.Context, db string, keepFull int, now time.Time) (RetentionPlan, error) {
+func (r *Repo) ApplyRetention(ctx context.Context, db string, p Policy, now time.Time) (RetentionPlan, error) {
 	backups, err := r.ListBackups(ctx, db)
 	if err != nil {
 		return RetentionPlan{}, err
@@ -110,7 +142,7 @@ func (r *Repo) ApplyRetention(ctx context.Context, db string, keepFull int, now 
 	if err != nil {
 		return RetentionPlan{}, err
 	}
-	plan := PlanRetention(backups, wal, keepFull)
+	plan := PlanRetention(backups, wal, p, now)
 
 	// Interrupted backups are cleaned up once they are clearly not running
 	// any more (their ID encodes their start time).

@@ -175,13 +175,31 @@ func TestExtractTarRejectsUnsafePaths(t *testing.T) {
 	}
 }
 
-func TestExtractTarRejectsLinks(t *testing.T) {
-	var buf bytes.Buffer
-	tw := tar.NewWriter(&buf)
-	tw.WriteHeader(&tar.Header{Name: "pg_tblspc/16384", Typeflag: tar.TypeSymlink, Linkname: "/mnt/ts"})
-	tw.Close()
-	if err := extractTar(&buf, t.TempDir()); err == nil || !strings.Contains(err.Error(), "tablespaces") {
-		t.Fatalf("err = %v", err)
+// Tablespace links are left out (restore makes its own, to where it put the
+// files); any other link is refused.
+func TestExtractTarLinks(t *testing.T) {
+	cases := []struct {
+		name    string
+		header  tar.Header
+		refused bool
+	}{
+		{"tablespace link", tar.Header{Name: "pg_tblspc/16384", Typeflag: tar.TypeSymlink, Linkname: "/mnt/ts"}, false},
+		{"other symlink", tar.Header{Name: "base/x", Typeflag: tar.TypeSymlink, Linkname: "/etc"}, true},
+		{"hard link", tar.Header{Name: "pg_tblspc/16384", Typeflag: tar.TypeLink, Linkname: "/etc/passwd"}, true},
+	}
+	for _, c := range cases {
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		tw.WriteHeader(&c.header)
+		tw.Close()
+		dir := t.TempDir()
+		err := extractTar(&buf, dir)
+		if (err != nil) != c.refused || (err != nil && !strings.Contains(err.Error(), "link")) {
+			t.Errorf("%s: err = %v", c.name, err)
+		}
+		if _, err := os.Lstat(filepath.Join(dir, filepath.FromSlash(c.header.Name))); err == nil {
+			t.Errorf("%s: a link was created", c.name)
+		}
 	}
 }
 
@@ -192,7 +210,7 @@ func TestWriteRecoveryConfig(t *testing.T) {
 	plan := &Plan{TargetTime: &target}
 
 	cmd := RestoreCommand("/usr/bin/pgbackupgo", "/etc/pg's backup.toml", "shop")
-	if err := writeRecoveryConfig(dir, cmd, plan); err != nil {
+	if err := writeRecoveryConfig(dir, cmd, "", plan); err != nil {
 		t.Fatal(err)
 	}
 	conf, _ := os.ReadFile(filepath.Join(dir, "postgresql.auto.conf"))
@@ -212,7 +230,7 @@ func TestWriteRecoveryConfig(t *testing.T) {
 
 	// Restoring to "latest" replays everything: no target, no action.
 	dir2 := t.TempDir()
-	writeRecoveryConfig(dir2, cmd, &Plan{})
+	writeRecoveryConfig(dir2, cmd, "", &Plan{})
 	conf, _ = os.ReadFile(filepath.Join(dir2, "postgresql.auto.conf"))
 	if strings.Contains(string(conf), "recovery_target") {
 		t.Errorf("latest restore should set no target:\n%s", conf)

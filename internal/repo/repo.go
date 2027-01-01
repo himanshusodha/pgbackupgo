@@ -9,6 +9,8 @@
 //	<db>/wal/000000010000000A000000F4.partial  the segment still being written
 //	<db>/wal/00000002.history              timeline history after a failover
 //	<db>/status.json                       how far WAL streaming has got
+//	<db>/lock/000000000007.json            who may back up or delete right now
+//	<db>/test-restore.json                 outcome of the last scheduled test restore
 //	<db>/restore-points.json               named points created with `mark`
 //
 // The repository is the source of truth: with only the bucket and the
@@ -36,6 +38,8 @@ type Repo struct {
 	Codec     *pipeline.Codec
 	ChunkSize int // bytes per stored chunk
 	Workers   int // parallel uploads/downloads
+
+	UploadLimit *storage.Limiter // caps backup uploads; nil = no limit
 }
 
 // Open builds a Repo from the config file.
@@ -67,7 +71,8 @@ func Open(cfg *config.Config) (*Repo, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Repo{Store: store, Codec: codec, ChunkSize: cfg.Backup.ChunkSizeMB << 20, Workers: cfg.Backup.Workers}, nil
+	return &Repo{Store: store, Codec: codec, ChunkSize: cfg.Backup.ChunkSizeMB << 20, Workers: cfg.Backup.Workers,
+		UploadLimit: storage.NewLimiter(cfg.Backup.MaxUploadKB)}, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -119,6 +124,16 @@ type Backup struct {
 	SegmentSize uint64 `json:"wal_segment_size"` // bytes per WAL segment
 
 	Archives []Archive `json:"archives"`
+
+	// Tablespaces lists the extra tablespaces. Backups made before this
+	// field existed have their archives but not this list.
+	Tablespaces []Tablespace `json:"tablespaces,omitempty"`
+}
+
+// Tablespace is an extra tablespace and where it was on the server.
+type Tablespace struct {
+	OID      int32  `json:"oid"`
+	Location string `json:"location"`
 }
 
 // Archive is one stream of the backup: "base.tar" (the data directory),
@@ -403,6 +418,42 @@ func (r *Repo) LoadStatus(ctx context.Context, db string) (*WALStatus, error) {
 	}
 	var s WALStatus
 	return &s, json.Unmarshal(data, &s)
+}
+
+// ---------------------------------------------------------------------------
+// Test restores
+// ---------------------------------------------------------------------------
+
+// TestRestore is the outcome of the last scheduled test restore.
+type TestRestore struct {
+	BackupID   string    `json:"backup_id,omitempty"`
+	FinishedAt time.Time `json:"finished_at"`
+	OK         bool      `json:"ok"`
+	Error      string    `json:"error,omitempty"`
+}
+
+func testRestoreKey(db string) string { return db + "/test-restore.json" }
+
+// SaveTestRestore records the outcome of a test restore.
+func (r *Repo) SaveTestRestore(ctx context.Context, db string, t TestRestore) error {
+	data, err := json.MarshalIndent(t, "", "  ")
+	if err != nil {
+		return err
+	}
+	return r.Store.Put(ctx, testRestoreKey(db), data)
+}
+
+// LoadTestRestore returns the last outcome, or nil if none was recorded.
+func (r *Repo) LoadTestRestore(ctx context.Context, db string) (*TestRestore, error) {
+	data, err := r.Store.Get(ctx, testRestoreKey(db))
+	if errors.Is(err, storage.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var t TestRestore
+	return &t, json.Unmarshal(data, &t)
 }
 
 // ---------------------------------------------------------------------------

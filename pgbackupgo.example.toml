@@ -16,21 +16,34 @@ path = "/var/lib/pgbackupgo"
 # region     = "us-east-1"
 # access_key = "${AWS_ACCESS_KEY_ID}"
 # secret_key = "${AWS_SECRET_ACCESS_KEY}"
+# Instead of variables, secrets can be read from files (useful because Postgres
+# needs them too while restoring):
+# access_key_file = "/etc/pgbackupgo.s3-access"
+# secret_key_file = "/etc/pgbackupgo.s3-secret"
 
 # AES-256 key, base64. Generate with `pgbackupgo keygen`. Keep a copy
 # somewhere safe: without it, the backups cannot be restored.
 # Leave empty to store backups unencrypted (compressed only).
 encryption_key = "${PGBACKUPGO_ENCRYPTION_KEY}"
+# encryption_key_file = "/etc/pgbackupgo.key"   # used when encryption_key is empty
 
 [backup]
 chunk_size_mb   = 32     # size of each stored piece
 workers         = 4      # parallel uploads and downloads
 fast_checkpoint = true   # start backups immediately (false = gentler on the server)
 max_rate_kb     = 0      # limit backup read speed on the server, KB/s (0 = no limit)
+max_upload_kb   = 0      # limit backup upload speed, KB/s (0 = no limit)
 
 [api]
 listen = "127.0.0.1:7480"    # HTTP API of `pgbackupgo run`
 token  = "${PGBACKUPGO_API_TOKEN}"   # if set, requests need "Authorization: Bearer <token>"
+
+# See docs/OPERATIONS.md.
+# [alerts]
+# webhook_url = "${SLACK_WEBHOOK_URL}"
+# wal_warn_mb = 1024
+# [test_restore]
+# every = "168h"
 
 # One [[database]] block per Postgres server to back up.
 [[database]]
@@ -44,5 +57,6 @@ diff_every = "24h"    # daily differential (Postgres 17+, summarize_wal = on)
 incr_every = "6h"     # incremental every 6 hours (Postgres 17+)
 
 keep_full     = 4     # keep the last 4 full backups and everything built on them
+# keep_days   = 30    # and/or: stay able to restore to any moment of the last 30 days
 partial_flush = "10s" # upload the unfinished WAL segment this often (max data loss on a quiet server)
 # slot        = "pgbackupgo_shop"  # replication slot name (default shown)

@@ -31,6 +31,7 @@ import (
 	"github.com/himanshusodha/pgbackupgo/internal/pg"
 	"github.com/himanshusodha/pgbackupgo/internal/pipeline"
 	"github.com/himanshusodha/pgbackupgo/internal/repo"
+	"github.com/himanshusodha/pgbackupgo/internal/storage"
 )
 
 // Options controls one backup run.
@@ -108,6 +109,8 @@ func Run(ctx context.Context, r *repo.Repo, db config.Database, opts Options) (*
 		return newArchiveWriter(ctx, r, db.Name, id, name, &archives), nil
 	}
 
+	// Only the base backup is throttled; WAL and metadata are not.
+	ctx = storage.WithLimiter(ctx, r.UploadLimit)
 	res, err := pg.BaseBackup(ctx, conn, opt, open)
 	if err != nil {
 		return nil, err
@@ -138,6 +141,9 @@ func Run(ctx context.Context, r *repo.Repo, db config.Database, opts Options) (*
 	}
 	if parent != nil {
 		b.Parent = parent.ID
+	}
+	for _, t := range res.Tablespaces {
+		b.Tablespaces = append(b.Tablespaces, repo.Tablespace{OID: t.OID, Location: t.Location})
 	}
 	// The manifest is written last: only now does the backup "exist".
 	if err := r.SaveBackup(ctx, b); err != nil {

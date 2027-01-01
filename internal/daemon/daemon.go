@@ -5,6 +5,8 @@
 //   - streams WAL continuously (one wal.Streamer each),
 //   - takes full/differential/incremental backups on schedule,
 //   - applies retention after each backup,
+//   - watches how much WAL the replication slot holds,
+//   - now and then restores the newest backup to prove it works (optional),
 //
 // and it serves an HTTP API to see what is going on and to trigger backups,
 // verification and restores.
@@ -19,6 +21,8 @@ import (
 	"time"
 
 	"github.com/himanshusodha/pgbackupgo/internal/config"
+	"github.com/himanshusodha/pgbackupgo/internal/lock"
+	"github.com/himanshusodha/pgbackupgo/internal/notify"
 	"github.com/himanshusodha/pgbackupgo/internal/repo"
 	"github.com/himanshusodha/pgbackupgo/internal/wal"
 )
@@ -28,6 +32,8 @@ type Options struct {
 	Log           *slog.Logger
 	Binary        string        // path of this executable, for restore_command
 	SchedulerTick time.Duration // how often schedules are checked (default 1 minute)
+	Version       string        // reported in the metrics
+	Lock          lock.Options  // repository lock timing; zero is the default
 }
 
 // Daemon runs streaming, scheduling and the HTTP API.
@@ -37,6 +43,9 @@ type Daemon struct {
 	opts Options
 	log  *slog.Logger
 	jobs *Jobs
+
+	stats    *stats
+	redactor notify.Redactor
 
 	mu        sync.Mutex
 	streamers map[string]*wal.Streamer // by database name, set by Run
@@ -50,7 +59,8 @@ func New(cfg *config.Config, r *repo.Repo, opts Options) *Daemon {
 	if opts.SchedulerTick <= 0 {
 		opts.SchedulerTick = time.Minute
 	}
-	return &Daemon{cfg: cfg, repo: r, opts: opts, log: opts.Log, jobs: NewJobs(), streamers: map[string]*wal.Streamer{}}
+	return &Daemon{cfg: cfg, repo: r, opts: opts, log: opts.Log, jobs: NewJobs(), streamers: map[string]*wal.Streamer{},
+		stats: newStats(), redactor: notify.NewRedactor(cfg)}
 }
 
 // Run starts everything and blocks until ctx is cancelled (Ctrl-C/SIGTERM),
@@ -66,6 +76,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 		wg.Go(func() { s.Run(ctx) })
 	}
 	wg.Go(func() { d.runScheduler(ctx) })
+	wg.Go(func() { d.runMonitor(ctx) })
+	if d.cfg.TestRestore.Every.Duration > 0 {
+		wg.Go(func() { d.runTestRestores(ctx) })
+	}
 
 	srv := &http.Server{Addr: d.cfg.API.Listen, Handler: d.Handler(ctx), ReadHeaderTimeout: 10 * time.Second}
 	serveErr := make(chan error, 1)

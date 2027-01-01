@@ -1,9 +1,11 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -39,32 +41,71 @@ func (l *Local) path(key string) (string, error) {
 
 // Put writes to a temporary file, syncs it, then renames it into place.
 // Rename is atomic on the same filesystem, so readers never see partial data.
-func (l *Local) Put(_ context.Context, key string, data []byte) error {
-	p, err := l.path(key)
+func (l *Local) Put(ctx context.Context, key string, data []byte) error {
+	p, tmp, err := l.writeTemp(ctx, key, data)
 	if err != nil {
 		return err
 	}
+	defer os.Remove(tmp) // no-op after a successful rename
+	return os.Rename(tmp, p)
+}
+
+// Create writes key only if it does not exist: a hard link fails when the
+// name is taken, and unlike rename never replaces it.
+func (l *Local) Create(ctx context.Context, key string, data []byte) (bool, error) {
+	p, tmp, err := l.writeTemp(ctx, key, data)
+	if err != nil {
+		return false, err
+	}
+	defer os.Remove(tmp)
+	err = os.Link(tmp, p)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, fs.ErrExist):
+		return false, nil
+	}
+	// Filesystems without hard links: create exclusively, then fill.
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if errors.Is(err, fs.ErrExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	_, err = f.Write(data)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err == nil, err
+}
+
+// writeTemp writes data next to where key belongs and syncs it. It returns
+// the final path and the temporary one.
+func (l *Local) writeTemp(ctx context.Context, key string, data []byte) (string, string, error) {
+	p, err := l.path(key)
+	if err != nil {
+		return "", "", err
+	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-		return err
+		return "", "", err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(p), filepath.Base(p)+tmpMarker+"*")
 	if err != nil {
-		return err
+		return "", "", err
 	}
-	defer os.Remove(tmp.Name()) // no-op after a successful rename
-
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
+	_, err = io.Copy(tmp, throttle(ctx, bytes.NewReader(data)))
+	if err == nil {
+		err = tmp.Sync()
 	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
 	}
-	if err := tmp.Close(); err != nil {
-		return err
+	if err != nil {
+		os.Remove(tmp.Name())
+		return "", "", err
 	}
-	return os.Rename(tmp.Name(), p)
+	return p, tmp.Name(), nil
 }
 
 // Get reads the file for key.

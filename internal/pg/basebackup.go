@@ -29,6 +29,8 @@ type BaseBackupResult struct {
 	StopLSN  uint64
 	Timeline int32
 	Manifest []byte // Postgres's backup_manifest (JSON list of files)
+
+	Tablespaces []pglogrepl.BaseBackupTablespace // extra tablespaces, if any
 }
 
 // OpenArchive is called once per archive in the backup ("base.tar" for the
@@ -77,6 +79,7 @@ func BaseBackup(ctx context.Context, conn *pgconn.PgConn, opts BaseBackupOptions
 	}
 	result.StartLSN = uint64(start.LSN)
 	result.Timeline = start.TimelineID
+	result.Tablespaces = start.Tablespaces
 
 	var (
 		current  io.WriteCloser // archive being received
