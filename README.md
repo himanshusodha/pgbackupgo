@@ -54,6 +54,12 @@ Before a risky change, run `pgbackupgo mark shop before-migration`. Later you ca
 - [Runbook: the server is gone](docs/runbooks/server-lost.md)
 - [Architecture](docs/ARCHITECTURE.md): how the code works, in reading order
 
+## Try it
+
+```sh
+./demo.sh    # menu: throwaway Postgres → back up → DROP TABLE → restore → compare
+```
+
 ## Development
 
 ```sh
