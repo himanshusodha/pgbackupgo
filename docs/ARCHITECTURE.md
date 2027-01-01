@@ -65,9 +65,11 @@ That is why a URL for a role with `REPLICATION` is all pgbackupgo needs.
 
 1. Open a replication connection and read the system id, timeline and version.
 2. For diff/incr, find the parent and send its `backup_manifest` with `UPLOAD_MANIFEST`.
-   Postgres uses its WAL summaries to send only changed blocks. If there is no usable
-   parent (no full backup yet, Postgres 15/16, summaries off), the backup falls back to full
-   and logs why.
+   Postgres uses its WAL summaries to send only changed blocks.
+   - **No parent yet** (for example, the first run): take a full backup and log why.
+   - **Postgres 15/16, or `summarize_wal` off:** fail with the fix. Taking a silent full
+     backup every few hours instead would be an expensive surprise. `doctor` warns about
+     this too.
 3. `BASE_BACKUP (WAL true, MANIFEST yes, CHECKPOINT fast|spread, INCREMENTAL?)`. Postgres 15+
    sends one CopyOut stream. Messages typed `n` start a new archive, `d` carry data, `m`
    start the manifest and `p` report progress (`pg/basebackup.go`).
