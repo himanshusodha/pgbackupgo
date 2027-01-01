@@ -140,3 +140,16 @@ func TestLoadRecordsAbsolutePath(t *testing.T) {
 		t.Fatal("unknown database should be an error")
 	}
 }
+
+// The example config shipped in the repository must always load.
+func TestExampleConfigLoads(t *testing.T) {
+	t.Setenv("PGBACKUPGO_ENCRYPTION_KEY", "")
+	cfg, err := Load("../../pgbackupgo.example.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := cfg.Database("shop")
+	if err != nil || db.KeepFull != 4 || db.Slot != "pgbackupgo_shop" || db.FullEvery.Hours() != 168 {
+		t.Fatalf("example database = %+v, %v", db, err)
+	}
+}

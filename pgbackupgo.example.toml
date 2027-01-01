@@ -1,0 +1,48 @@
+# pgbackupgo configuration. Copy to pgbackupgo.toml and edit.
+# ${VAR} is replaced with the environment variable VAR, so secrets can
+# stay out of this file.
+
+[repo]
+# Where backups are stored: "local" (a directory) or "s3" (any
+# S3-compatible store: AWS S3, Cloudflare R2, MinIO, Backblaze B2...).
+type = "local"
+path = "/var/lib/pgbackupgo"
+
+# type = "s3"
+# [repo.s3]
+# endpoint   = "s3.amazonaws.com"   # R2: "<account>.r2.cloudflarestorage.com"
+# bucket     = "my-backups"
+# prefix     = "pgbackupgo"         # optional folder inside the bucket
+# region     = "us-east-1"
+# access_key = "${AWS_ACCESS_KEY_ID}"
+# secret_key = "${AWS_SECRET_ACCESS_KEY}"
+
+# AES-256 key, base64. Generate with `pgbackupgo keygen`. Keep a copy
+# somewhere safe: without it, the backups cannot be restored.
+# Leave empty to store backups unencrypted (compressed only).
+encryption_key = "${PGBACKUPGO_ENCRYPTION_KEY}"
+
+[backup]
+chunk_size_mb   = 32     # size of each stored piece
+workers         = 4      # parallel uploads and downloads
+fast_checkpoint = true   # start backups immediately (false = gentler on the server)
+max_rate_kb     = 0      # limit backup read speed on the server, KB/s (0 = no limit)
+
+[api]
+listen = "127.0.0.1:7480"    # HTTP API of `pgbackupgo run`
+token  = "${PGBACKUPGO_API_TOKEN}"   # if set, requests need "Authorization: Bearer <token>"
+
+# One [[database]] block per Postgres server to back up.
+[[database]]
+name = "shop"
+# A role WITH LOGIN REPLICATION (see `pgbackupgo setup shop`).
+url  = "postgres://pgbackup:${SHOP_DB_PASSWORD}@db.example.com:5432/postgres?sslmode=require"
+
+# Schedule. WAL is streamed continuously regardless.
+full_every = "168h"   # weekly full backup
+diff_every = "24h"    # daily differential (Postgres 17+, summarize_wal = on)
+incr_every = "6h"     # incremental every 6 hours (Postgres 17+)
+
+keep_full     = 4     # keep the last 4 full backups and everything built on them
+partial_flush = "10s" # upload the unfinished WAL segment this often (max data loss on a quiet server)
+# slot        = "pgbackupgo_shop"  # replication slot name (default shown)
